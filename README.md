@@ -42,7 +42,9 @@ SkillServer supports both **environment variables** and **command-line flags**. 
 | `SKILLSERVER_DIR` | `SKILLS_DIR` | `./skills` | Directory to store skills |
 | `SKILLSERVER_PORT` | `PORT` | `8080` | Port for the web server |
 | `SKILLSERVER_GIT_REPOS` | `GIT_REPOS` | (empty) | Comma-separated Git repository URLs |
-| `SKILLSERVER_ENABLE_LOGGING` | (none) | `false` | Enable logging to stderr (default: false to avoid interfering with MCP stdio) |
+| `SKILLSERVER_MCP_TRANSPORT` | (none) | `stdio` | MCP transport to expose: `stdio` or `http` (Streamable HTTP) |
+| `SKILLSERVER_MCP_HTTP_PATH` | (none) | `/mcp` | URL path at which the MCP Streamable HTTP handler is mounted (when transport is `http`) |
+| `SKILLSERVER_ENABLE_LOGGING` | (none) | `false` for `stdio`, `true` for `http` | Enable logging to stderr (disabled by default on `stdio` to avoid interfering with the MCP protocol) |
 
 ### Command-Line Flags
 
@@ -51,7 +53,9 @@ SkillServer supports both **environment variables** and **command-line flags**. 
 | `--dir` | Directory to store skills (overrides `SKILLSERVER_DIR` or `SKILLS_DIR`) |
 | `--port` | Port for the web server (overrides `SKILLSERVER_PORT` or `PORT`) |
 | `--git-repos` | Comma-separated list of Git repository URLs (overrides `SKILLSERVER_GIT_REPOS` or `GIT_REPOS`) |
-| `--enable-logging` | Enable logging to stderr (overrides `SKILLSERVER_ENABLE_LOGGING`). Default: false (disabled to avoid interfering with MCP stdio protocol) |
+| `--mcp-transport` | MCP transport: `stdio` (default) or `http` (Streamable HTTP, mounted on the web server at `--mcp-http-path`). Overrides `SKILLSERVER_MCP_TRANSPORT` |
+| `--mcp-http-path` | URL path to mount the MCP Streamable HTTP handler at when `--mcp-transport=http` (default `/mcp`). Overrides `SKILLSERVER_MCP_HTTP_PATH` |
+| `--enable-logging` | Enable logging to stderr (overrides `SKILLSERVER_ENABLE_LOGGING`). Default: false for `stdio` transport, true for `http` transport |
 
 ## Usage
 
@@ -113,11 +117,50 @@ docker run -p 8080:8080 \
   --dir /app/skills --port 8080 --git-repos "https://github.com/user/repo.git"
 ```
 
+## MCP Transports
+
+SkillServer can expose its MCP interface over two transports:
+
+- **stdio** (default): the MCP server runs on the main thread using stdin/stdout, the standard transport for locally spawned MCP subprocesses (Claude Desktop, Cline, Wiz, LocalAI, etc.). The web UI / REST API still run on `--port` alongside it.
+- **http** (Streamable HTTP, [spec 2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http)): the MCP server is exposed as an HTTP endpoint mounted on the same web server, at `--mcp-http-path` (default `/mcp`). This lets remote clients and sidecars connect to a long-running SkillServer over the network without spawning a subprocess.
+
+Select the transport with `--mcp-transport=stdio|http` or `SKILLSERVER_MCP_TRANSPORT`.
+
+### Streamable HTTP Example
+
+```bash
+./skillserver --mcp-transport=http --port=8080
+# MCP endpoint:  http://localhost:8080/mcp
+# Web UI / REST: http://localhost:8080/
+```
+
+With Docker:
+
+```bash
+docker run -i --rm -p 8080:8080 \
+  -e SKILLSERVER_MCP_TRANSPORT=http \
+  -e SKILLSERVER_DIR=/app/skills \
+  -e SKILLSERVER_PORT=8080 \
+  -v $(pwd)/skills:/app/skills \
+  ghcr.io/mudler/skillserver:latest
+```
+
+Quick sanity check with `curl` (the MCP Streamable HTTP transport requires `Accept: application/json, text/event-stream`):
+
+```bash
+curl -N -X POST http://localhost:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0.1"}}}'
+```
+
+The server responds with an SSE `message` event carrying the JSON-RPC result and returns an `Mcp-Session-Id` header that subsequent requests must echo back via the `Mcp-Session-Id` header.
+
 ## MCP Client Configuration
 
-SkillServer runs as an MCP server over stdio, making it compatible with any MCP client. Here are configuration examples for popular clients:
+SkillServer runs as an MCP server over stdio by default, making it compatible with any MCP client. For clients that speak Streamable HTTP, point them at `http://<host>:<port>/mcp` when running with `--mcp-transport=http`. Examples below use the stdio transport.
 
-**Note:** When using SkillServer as an MCP server, logging is disabled by default to avoid interfering with the stdio protocol. Enable it only for debugging purposes.
+**Note:** When running over stdio, logging is disabled by default to avoid interfering with the protocol — enable it only for debugging. On the http transport, logging is enabled by default.
 
 ### [Wiz](https://github.com/mudler/wiz)
 

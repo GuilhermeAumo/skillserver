@@ -93,6 +93,17 @@ func NewServer(skillManager domain.SkillManager, fsManager *domain.FileSystemMan
 	return server
 }
 
+// MountHandler mounts a raw [http.Handler] at the given path on the Echo
+// server. It is intended for embedding non-Echo handlers (e.g. the MCP
+// Streamable HTTP transport) on the same port as the REST API / Web UI.
+//
+// The handler is registered for all HTTP methods. Must be called before
+// [Server.Start]. Static routes take priority over the UI wildcard, so
+// mounting at e.g. "/mcp" will not conflict with the UI.
+func (s *Server) MountHandler(path string, h http.Handler) {
+	s.echo.Any(path, echo.WrapHandler(h))
+}
+
 // Start starts the web server
 func (s *Server) Start(addr string) error {
 	s.httpServer = &http.Server{

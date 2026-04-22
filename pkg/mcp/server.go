@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -104,4 +105,17 @@ func (s *Server) Run(ctx context.Context) error {
 // RunWithTransport starts the MCP server with the given transport (e.g. in-memory for in-process embedding).
 func (s *Server) RunWithTransport(ctx context.Context, transport mcp.Transport) error {
 	return s.mcpServer.Run(ctx, transport)
+}
+
+// StreamableHTTPHandler returns an [http.Handler] that serves this MCP server
+// over the MCP Streamable HTTP transport (spec 2025-06-18). The same
+// underlying *mcp.Server instance is reused for every incoming session.
+//
+// The returned handler exposes a single endpoint that accepts POST (client
+// messages), GET (server->client SSE stream), and DELETE (session termination)
+// at whatever path it is mounted on (e.g. "/mcp"). Pass opts=nil for defaults.
+func (s *Server) StreamableHTTPHandler(opts *mcp.StreamableHTTPOptions) http.Handler {
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return s.mcpServer
+	}, opts)
 }

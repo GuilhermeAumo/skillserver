@@ -86,15 +86,27 @@ func main() {
 	if defaultGitRepos == "" {
 		defaultGitRepos = getEnvOrEmpty("GIT_REPOS")
 	}
-	// Logging defaults to false (disabled) to avoid interfering with MCP stdio
-	defaultEnableLogging := getEnvBool("SKILLSERVER_ENABLE_LOGGING", false)
+	defaultMCPTransport := strings.ToLower(getEnvOrDefault("SKILLSERVER_MCP_TRANSPORT", "stdio"))
+	defaultMCPHTTPPath := getEnvOrDefault("SKILLSERVER_MCP_HTTP_PATH", "/mcp")
+	// Logging defaults to false for stdio (to avoid polluting the MCP stdio
+	// protocol), but defaults to true for the http transport since there is
+	// no stdio stream to interfere with.
+	loggingDefault := defaultMCPTransport == "http"
+	defaultEnableLogging := getEnvBool("SKILLSERVER_ENABLE_LOGGING", loggingDefault)
 
 	// Parse command line flags (flags override environment variables)
 	skillsDir := flag.String("dir", defaultDir, "Directory to store skills (env: SKILLSERVER_DIR or SKILLS_DIR)")
 	port := flag.String("port", defaultPort, "Port for the web server (env: SKILLSERVER_PORT or PORT)")
 	gitReposFlag := flag.String("git-repos", defaultGitRepos, "Comma-separated list of Git repository URLs to sync (env: SKILLSERVER_GIT_REPOS or GIT_REPOS)")
-	enableLogging := flag.Bool("enable-logging", defaultEnableLogging, "Enable logging to stderr (env: SKILLSERVER_ENABLE_LOGGING). Default: false (disabled to avoid interfering with MCP stdio)")
+	mcpTransport := flag.String("mcp-transport", defaultMCPTransport, "MCP transport to expose: 'stdio' (default) or 'http' (Streamable HTTP, mounted on the web server at --mcp-http-path) (env: SKILLSERVER_MCP_TRANSPORT)")
+	mcpHTTPPath := flag.String("mcp-http-path", defaultMCPHTTPPath, "URL path at which to mount the MCP Streamable HTTP handler when --mcp-transport=http (env: SKILLSERVER_MCP_HTTP_PATH)")
+	enableLogging := flag.Bool("enable-logging", defaultEnableLogging, "Enable logging to stderr (env: SKILLSERVER_ENABLE_LOGGING). Default: false for stdio transport (to avoid interfering with MCP stdio), true for http transport")
 	flag.Parse()
+
+	transport := strings.ToLower(*mcpTransport)
+	if transport != "stdio" && transport != "http" {
+		log.Fatalf("Invalid --mcp-transport %q: must be 'stdio' or 'http'", *mcpTransport)
+	}
 
 	// Setup logger based on flag
 	logger := setupLogger(*enableLogging)
@@ -192,20 +204,29 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-	// Start web server in a goroutine (non-blocking)
+	// Create MCP server (tools, etc. are registered in NewServer).
+	mcpServer := mcp.NewServer(skillManager)
+
+	// Create the web server. For the http MCP transport, mount the Streamable
+	// HTTP handler on the same Echo server BEFORE Start() is called.
 	webServer := web.NewServer(skillManager, fsManager, gitRepos, gitSyncer, configManager, *enableLogging)
+	if transport == "http" {
+		webServer.MountHandler(*mcpHTTPPath, mcpServer.StreamableHTTPHandler(nil))
+	}
+
+	// Start web server in a goroutine (non-blocking)
 	go func() {
 		addr := fmt.Sprintf(":%s", finalPort)
 		if *enableLogging {
 			log.Printf("Starting web server on %s", addr)
+			if transport == "http" {
+				log.Printf("MCP Streamable HTTP transport mounted at %s (http://localhost:%s%s)", *mcpHTTPPath, finalPort, *mcpHTTPPath)
+			}
 		}
 		if err := webServer.Start(addr); err != nil {
 			log.Printf("Web server error: %v", err)
 		}
 	}()
-
-	// Start MCP server on main thread (blocking, stdio)
-	mcpServer := mcp.NewServer(skillManager)
 
 	// Handle shutdown in a goroutine
 	go func() {
@@ -230,12 +251,18 @@ func main() {
 		}
 	}()
 
-	// Run MCP server (blocks main thread)
-	// Note: No logging here to avoid interfering with stdio protocol
-	if err := mcpServer.Run(ctx); err != nil {
-		// Only log errors if logging is enabled
-		if *enableLogging {
-			log.Printf("MCP server error: %v", err)
+	switch transport {
+	case "http":
+		// MCP is served over HTTP by the web server. Block on context
+		// cancellation (triggered by the signal handler above).
+		<-ctx.Done()
+	default: // "stdio"
+		// Run MCP server on stdio (blocks main thread).
+		// Note: No logging here to avoid interfering with stdio protocol.
+		if err := mcpServer.Run(ctx); err != nil {
+			if *enableLogging {
+				log.Printf("MCP server error: %v", err)
+			}
 		}
 	}
 }
